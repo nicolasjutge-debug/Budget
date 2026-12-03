@@ -1381,6 +1381,54 @@
     return supprimees;
   }
 
+  // ---------- Contrôle des virements (doublons) ----------
+  // Un virement saisi deux fois (à la main, via une série récurrente ou à l'import d'un relevé) fausse le solde
+  // sans que rien ne le signale : toute nouvelle écriture de virement est donc comparée aux virements déjà
+  // présents — même sens, même montant (au centime) et date proche (même mois civil, ou 7 jours au plus
+  // d'écart) — et l'utilisateur tranche : « s'agit-il d'un doublon ? ». Le compte cible n'est volontairement
+  // pas un critère : une erreur de compte lors d'une ressaisie resterait sinon invisible.
+  function estVirement(t){ return t.typePaiement==='virement' || !!t.compteVirement || !!t.miroirId; }
+  function ecartEnJours(a, b){ return Math.abs(Math.round((new Date(a+'T00:00:00') - new Date(b+'T00:00:00')) / 86400000)); }
+  function virementsSimilaires(v, existantes, ignorerId, ignorerRid){
+    return existantes.filter(function(x){
+      if((ignorerId && x.id===ignorerId) || (ignorerRid && x.recurrenceId===ignorerRid)) return false;
+      if(!estVirement(x) || x.type!==v.type || Math.abs(x.montant - v.montant) >= 0.005) return false;
+      return x.date.slice(0,7)===v.date.slice(0,7) || ecartEnJours(x.date, v.date) <= 7;
+    }).sort(trierParDateDesc);
+  }
+  function libelleVirementControle(x){
+    var compte = x.compteVirement ? getCompte(x.compteVirement) : null;
+    var intitule = compte ? ((x.type==='sortie' ? 'Virement vers ' : 'Virement depuis ')+compte.nom) : (x.description || 'Virement');
+    return intitule+' — '+(x.type==='entree' ? '+' : '−')+formatMontant(x.montant)+' — '+formatDateAffichage(x.date)+(x.recurrent ? ' (récurrent)' : '');
+  }
+  function apercuVirements(liste){
+    return liste.slice(0,3).map(function(x){ return '• '+libelleVirementControle(x); }).join('\n') +
+      (liste.length>3 ? '\n… et '+(liste.length-3)+' autre'+(liste.length-3>1?'s':'') : '');
+  }
+  // Saisie manuelle : retourne true si l'enregistrement peut continuer (aucun doublon suspecté, ou
+  // l'utilisateur répond « non, ce n'est pas un doublon »). Appelée avant toute modification des données.
+  function confirmerAbsenceDoublonVirement(v, ignorerId, ignorerRid){
+    var similaires = virementsSimilaires(v, state.transactions, ignorerId, ignorerRid);
+    if(similaires.length===0) return true;
+    var question = 'Un virement du même montant existe déjà à une date proche :\n'+apercuVirements(similaires)+
+      '\n\nS\'agit-il d\'un doublon ?\n\nOK = oui, doublon : rien n\'est enregistré\nAnnuler = non : enregistrer quand même';
+    if(confirm(question)){ toast('Doublon évité — virement non enregistré'); return false; }
+    return true;
+  }
+  // Import de relevé : les lignes de virement qui ressemblent à un virement déjà saisi (celui d'une série
+  // récurrente, par exemple, dont le libellé diffère de celui de la banque et que la comparaison exacte de
+  // signatureTransaction ne reconnaît donc pas) sont soumises en UNE question ; si l'utilisateur confirme
+  // le doublon, elles sont écartées de l'import, sinon elles sont importées avec les autres.
+  function ecarterDoublonsVirements(nouvelles, existantes){
+    var suspects = nouvelles.filter(function(n){ return estVirement(n) && virementsSimilaires(n, existantes, '', '').length>0; });
+    if(suspects.length===0) return nouvelles;
+    var question = suspects.length+' virement'+(suspects.length>1 ? 's du fichier ont' : ' du fichier a')+
+      ' le même montant qu\'un virement déjà saisi à une date proche :\n'+apercuVirements(suspects)+
+      '\n\nS\'agit-il de doublons ?\n\nOK = oui : ces lignes ne sont pas importées\nAnnuler = non : les importer aussi';
+    if(!confirm(question)) return nouvelles;
+    return nouvelles.filter(function(n){ return suspects.indexOf(n)===-1; });
+  }
+
   // ---------- Archivage annuel ----------
   function anneeDe(t){ return parseInt(t.date.slice(0,4), 10); }
   function anneesDisponiblesPourArchivage(){
@@ -2795,6 +2843,7 @@
       var signaturesExistantes = {};
       state.transactions.forEach(function(t){ signaturesExistantes[signatureTransaction(t)] = true; });
       var nouvelles = transactions.filter(function(t){ return !signaturesExistantes[signatureTransaction(t)]; });
+      nouvelles = ecarterDoublonsVirements(nouvelles, state.transactions);
       var doublons = transactions.length - nouvelles.length;
       if(nouvelles.length===0){ toast('Tous les mouvements de ce fichier sont déjà importés'); return; }
       var message = nouvelles.length+' mouvement(s) à importer'+(doublons>0? ' ('+doublons+' déjà présents, ignorés)':'')+'. Continuer ?';
@@ -2857,6 +2906,7 @@
       var signaturesExistantes = {};
       (compte.transactions||[]).forEach(function(t){ signaturesExistantes[signatureTransaction(t)] = true; });
       var nouvelles = transactions.filter(function(t){ return !signaturesExistantes[signatureTransaction(t)]; });
+      nouvelles = ecarterDoublonsVirements(nouvelles, compte.transactions||[]);
       var doublons = transactions.length - nouvelles.length;
       if(nouvelles.length===0){ toast('Tous les mouvements de ce fichier sont déjà importés'); e.target.value=''; return; }
       var message = nouvelles.length+' mouvement(s) à importer dans « '+compte.nom+' »'+(doublons>0? ' ('+doublons+' déjà présents, ignorés)':'')+'. Continuer ?';
@@ -3146,6 +3196,25 @@
     var champFinAffiche = document.getElementById('ligne-champ-recurrence-fin').style.display !== 'none';
     var recurrenceFinChoisie = champFinAffiche ? (document.getElementById('input-recurrence-fin').value || '') : '';
     if(recurrenceFinChoisie && recurrenceFinChoisie < date){ toast('La date de fin doit être postérieure ou égale à la date du mouvement'); return; }
+
+    // Contrôle des virements (voir confirmerAbsenceDoublonVirement) : à la création d'un virement, ou quand son
+    // montant, sa date, son sens ou son compte change — modifier un simple libellé ne rouvre pas la question.
+    // Depuis un compte d'épargne, l'écriture réellement créée est son pendant côté Courant (sens inversé). Les
+    // autres échéances de la même série sont ignorées (une série hebdomadaire ressemble forcément à elle-même).
+    if(typePaiement==='virement'){
+      var virementAControler = null;
+      if(compteCible){
+        if(!(id && document.getElementById('input-a-miroir-existant').value === '1')){
+          virementAControler = {v:{type: type==='sortie' ? 'entree' : 'sortie', montant:montant, date:date}, ignorerId:'', ignorerRid:''};
+        }
+      } else {
+        var avantControle = id ? state.transactions.find(function(x){ return x.id===id; }) : null;
+        var virementInchange = !!avantControle && avantControle.typePaiement==='virement' && avantControle.type===type &&
+          avantControle.date===date && Math.abs(avantControle.montant - montant) < 0.005 && (avantControle.compteVirement||'')===compteVirementChoisi;
+        if(!virementInchange) virementAControler = {v:{type:type, montant:montant, date:date}, ignorerId:id, ignorerRid: avantControle ? (avantControle.recurrenceId||'') : ''};
+      }
+      if(virementAControler && !confirmerAbsenceDoublonVirement(virementAControler.v, virementAControler.ignorerId, virementAControler.ignorerRid)) return;
+    }
 
     if(compteCible){
       var compte = getCompte(compteCible);
