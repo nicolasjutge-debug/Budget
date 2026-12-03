@@ -384,6 +384,14 @@
         </select>
         <span class="aide-texte" style="margin:0">Jusqu'à fin d'année ; sur un mouvement déjà ancien, les échéances passées sont aussi générées et impactent le solde.</span>
       </label>
+      <div class="etiquette-champ" id="ligne-champ-recurrence-fin" style="display:none">
+        <label for="input-recurrence-fin">Date de fin de la série (facultatif)</label>
+        <span style="display:flex;align-items:center;gap:8px">
+          <input type="date" id="input-recurrence-fin" class="input-texte" style="flex:1;min-width:0">
+          <button type="button" id="btn-effacer-recurrence-fin" class="bouton-icone" style="padding:10px 12px" aria-label="Effacer la date de fin">✕</button>
+        </span>
+        <span class="aide-texte" style="margin:0">Dernière échéance incluse : la série s'arrête là, y compris les années suivantes, et les échéances postérieures sont supprimées (avec leur reflet sur le compte d'épargne pour un virement). Laisser vide pour la poursuivre.</span>
+      </div>
       <button type="submit" class="bouton-principal">Enregistrer</button>
       <button type="button" id="btn-dupliquer-transaction" class="bouton-secondaire" style="display:none">Dupliquer ce mouvement</button>
       <button type="button" id="btn-supprimer-transaction" class="bouton-danger" style="display:none">Supprimer ce mouvement</button>
@@ -486,6 +494,8 @@
   function formatMontant(n){ return formateurMontant.format(n||0); }
   function formatPct(n){ return (Math.round(n*10)/10).toLocaleString('fr-FR', {minimumFractionDigits:0, maximumFractionDigits:1}) + '%'; }
   function formatDateAffichage(dateStr){ var d = new Date(dateStr+'T00:00:00'); return d.toLocaleDateString('fr-FR', {day:'2-digit', month:'short', year:'numeric'}); }
+  // Mois et année abrégés (ex. « déc. 2027 ») : forme compacte de la date de fin d'une série dans les listes.
+  function formatMoisAnnee(dateStr){ var d = new Date(dateStr+'T00:00:00'); return d.toLocaleDateString('fr-FR', {month:'short', year:'numeric'}); }
   // Date du jour au format YYYY-MM-DD en heure LOCALE (contrairement à toISOString() qui est en UTC
   // et peut donc désigner encore « hier » en soirée pour un fuseau en avance sur UTC comme la France).
   function dateLocaleISO(d){
@@ -960,30 +970,44 @@
   //   échéance, un an jour pour jour après la saisie.
   // Ces occurrences futures s'intègrent naturellement à Répartition/Optimisation (période « Cette
   // année » ou « Tout ») mais n'impactent pas le solde tant que leur date n'est pas atteinte.
+  // Date de fin facultative d'une série (base.recurrenceFin, « YYYY-MM-DD », dernière échéance incluse) :
+  // aucune occurrence n'est générée au-delà — ni ici à la création, ni par le rattrapage de début
+  // d'année (voir synchroniserRecurrences). Sans elle, une série se reconduit indéfiniment, année
+  // après année. Portée par chaque occurrence au même titre que les autres champs de la série.
   function fabriquerOccurrence(base, dateOccurrence){
-    return {
+    var occ = {
       id: genId(), type: base.type, montant: base.montant, categorie: base.categorie,
       description: base.description, date: dateOccurrence, typePaiement: base.typePaiement, compteVirement: base.compteVirement,
       miroirDepuis: base.miroirDepuis, recurrent: true, recurrenceId: base.recurrenceId, recurrenceFrequence: base.recurrenceFrequence
     };
+    if(base.recurrenceFin) occ.recurrenceFin = base.recurrenceFin;
+    return occ;
   }
   function genererOccurrencesRecurrentes(base, frequence){
     var d0 = new Date(base.date+'T00:00:00');
     var occurrences = [];
+    var fin = base.recurrenceFin || '';
+    // Ajoute une occurrence tant que la date de fin n'est pas dépassée ; retourne false dès qu'elle l'est
+    // (les dates étant générées par ordre croissant, aucune suivante ne pourrait rentrer non plus).
+    function ajouterOcc(dateISO){
+      if(fin && dateISO > fin) return false;
+      occurrences.push(fabriquerOccurrence(base, dateISO));
+      return true;
+    }
 
     if(frequence === 'hebdomadaire'){
       var an0 = d0.getFullYear();
       for(var k=1; ; k++){
         var d = new Date(an0, d0.getMonth(), d0.getDate() + 7*k);
         if(d.getFullYear() !== an0) break; // sorti de l'année civile de départ
-        occurrences.push(fabriquerOccurrence(base, dateLocaleISO(d)));
+        if(!ajouterOcc(dateLocaleISO(d))) break;
       }
       return occurrences;
     }
 
     if(frequence === 'annuel'){
       var dSuivante = new Date(d0.getFullYear()+1, d0.getMonth(), d0.getDate());
-      occurrences.push(fabriquerOccurrence(base, dateLocaleISO(dSuivante)));
+      ajouterOcc(dateLocaleISO(dSuivante));
       return occurrences;
     }
 
@@ -995,7 +1019,7 @@
       var dernierJourMois = new Date(anneeCible, mois+1, 0).getDate();
       var jour = Math.min(jourCible, dernierJourMois);
       var dateOccurrence = anneeCible + '-' + String(mois+1).padStart(2,'0') + '-' + String(jour).padStart(2,'0');
-      occurrences.push(fabriquerOccurrence(base, dateOccurrence));
+      if(!ajouterOcc(dateOccurrence)) break;
     }
     return occurrences;
   }
@@ -1010,7 +1034,10 @@
   // inclus, en respectant le pas de la fréquence (peut rattraper plusieurs années d'un coup si
   // l'app est restée fermée longtemps). Idempotent : une série déjà à jour n'est jamais retouchée,
   // donc un appel à chaque démarrage ne duplique rien.
-  function synchroniserRecurrences(){
+  // Date de fin (recurrenceFin, lue sur la dernière occurrence connue de la série) : le rattrapage ne génère
+  // plus rien au-delà. ridCible (facultatif) limite le travail à UNE série et saute le test « déjà à jour » :
+  // utilisé par appliquerFinSerie quand une date de fin est repoussée ou retirée.
+  function synchroniserRecurrences(ridCible){
     var anneeActuelle = new Date().getFullYear();
     var series = {};
     // Clé recurrenceId+date déjà présente dans les données : vérifiée avant CHAQUE ajout, en plus du
@@ -1026,6 +1053,7 @@
     function ajouterSiAbsente(rid, dateOcc, base){
       var cle = rid+'|'+dateOcc;
       if(existantes[cle]) return;
+      if(base.recurrenceFin && dateOcc > base.recurrenceFin) return; // au-delà de la date de fin de la série
       existantes[cle] = true;
       var occ = fabriquerOccurrence(base, dateOcc);
       ajouts.push(occ);
@@ -1037,9 +1065,14 @@
       if(dateOcc >= seuil) creerMiroirVirement(occ);
     }
     Object.keys(series).forEach(function(rid){
+      if(ridCible && rid !== ridCible) return;
       var occs = series[rid];
       var derniere = occs.reduce(function(a,b){ return a.date > b.date ? a : b; });
-      if(anneeDe(derniere) >= anneeActuelle) return; // déjà à jour
+      // Avec ridCible (prolongation explicite d'une série dont la date de fin vient d'être repoussée ou
+      // retirée, voir appliquerFinSerie), le test « déjà à jour » est volontairement sauté : la dernière
+      // occurrence peut être datée de cette année tout en laissant des mois à régénérer jusqu'à décembre.
+      // Au démarrage (sans argument), il continue de protéger les séries déjà complètes.
+      if(!ridCible && anneeDe(derniere) >= anneeActuelle) return; // déjà à jour
       var freq = derniere.recurrenceFrequence;
       // typePaiement / compteVirement / miroirDepuis doivent être recopiés comme tous les autres
       // champs de la série (voir fabriquerOccurrence) : sans eux, les échéances rattrapées d'un
@@ -1051,7 +1084,7 @@
         type: derniere.type, montant: derniere.montant, categorie: derniere.categorie,
         description: derniere.description, typePaiement: derniere.typePaiement,
         compteVirement: derniere.compteVirement, miroirDepuis: derniere.miroirDepuis,
-        recurrenceId: rid, recurrenceFrequence: freq
+        recurrenceId: rid, recurrenceFrequence: freq, recurrenceFin: derniere.recurrenceFin
       };
       if(freq === 'hebdomadaire'){
         var curseurH = new Date(derniere.date+'T00:00:00');
@@ -1088,6 +1121,47 @@
     });
     if(ajouts.length>0) state.transactions = state.transactions.concat(ajouts);
     return ajouts.length;
+  }
+  // ---------- Date de fin d'une série récurrente ----------
+  // Échéances d'une série (même recurrenceId) strictement postérieures à une date de fin « YYYY-MM-DD » :
+  // l'échéance datée exactement ce jour-là est conservée (fin incluse).
+  function echeancesApresFin(rid, fin){
+    if(!rid || !fin) return [];
+    return state.transactions.filter(function(x){ return x.recurrenceId===rid && x.date > fin; });
+  }
+  // Applique une nouvelle date de fin ('' = série sans fin) à TOUTE la série, en trois temps :
+  // 1) la date est inscrite sur chaque occurrence — c'est une métadonnée de série, pas un champ
+  //    financier : la poser aussi sur les échéances déjà passées ne les « réécrit » pas (voir
+  //    propagerModificationSerie, qui protège le passé pour les montants). La reconduction de début
+  //    d'année (synchroniserRecurrences) la relit sur la dernière occurrence pour ne plus rien
+  //    générer au-delà ;
+  // 2) les échéances postérieures à la fin sont retirées avec leur écriture miroir côté compte
+  //    d'épargne (virement récurrent), sinon elles y resteraient en doublon orphelin ;
+  // 3) si la fin est repoussée ou retirée, les échéances manquantes sont générées jusqu'à décembre de
+  //    l'année en cours (même horizon que partout ailleurs), miroirs compris.
+  // La confirmation éventuelle (échéances à supprimer, dont des passées) est demandée par l'appelant,
+  // avant toute modification. Retourne {retirees, ajoutees}.
+  function appliquerFinSerie(rid, fin){
+    var retirees = 0;
+    state.transactions.forEach(function(x){
+      if(x.recurrenceId !== rid) return;
+      if(fin) x.recurrenceFin = fin; else delete x.recurrenceFin;
+    });
+    if(fin){
+      var aRetirer = echeancesApresFin(rid, fin);
+      aRetirer.forEach(function(x){ if(x.miroirId) supprimerMiroirLie(x); });
+      state.transactions = state.transactions.filter(function(x){ return !(x.recurrenceId===rid && x.date > fin); });
+      retirees = aRetirer.length;
+    }
+    var ajoutees = synchroniserRecurrences(rid) || 0;
+    return {retirees:retirees, ajoutees:ajoutees};
+  }
+  // Fin de phrase des toasts « N échéance(s) … » à la création d'une série : jusqu'à la date de fin quand
+  // elle tombe avant l'horizon de génération initial (décembre de l'année du mouvement), sinon les
+  // formulations habituelles.
+  function libelleHorizonSerie(frequence, dateBase, fin){
+    if(fin && frequence !== 'annuel' && fin <= dateBase.slice(0,4)+'-12-31') return 'jusqu\'au '+formatDateAffichage(fin);
+    return frequence==='annuel' ? 'reconduite l\'an prochain' : 'jusqu\'à fin d\'année';
   }
   // Migration ponctuelle et idempotente : un virement vers/depuis un compte d'épargne vivait
   // auparavant dans le champ categorie (sélectionné dans le menu Catégorie) ; il vit maintenant
@@ -1390,6 +1464,16 @@
   }
 
   // ---------- Rendu : liste de mouvements (partagé) ----------
+  // Pastille « ↻ mensuel » d'un mouvement récurrent ; si la série a une date de fin, le mois de fin s'y
+  // ajoute (« ↻ mensuel → oct. 2026 ») et la date exacte figure dans l'infobulle. Partagée par la liste
+  // des mouvements et les résultats de recherche pour qu'elles affichent exactement la même chose.
+  function marqueRecurrentHtml(t){
+    if(!t.recurrent) return '';
+    var frequence = LIBELLES_FREQUENCE[t.recurrenceFrequence] ? ' '+LIBELLES_FREQUENCE[t.recurrenceFrequence] : '';
+    var fin = t.recurrenceFin ? ' → '+formatMoisAnnee(t.recurrenceFin) : '';
+    var infobulle = 'Mouvement récurrent' + (t.recurrenceFin ? ' — jusqu\'au '+formatDateAffichage(t.recurrenceFin) : '');
+    return ' <span class="marque-recurrent" title="'+escapeHtml(infobulle)+'">↻'+frequence+fin+'</span>';
+  }
   function renderListeMouvements(txs, masquerAVenir, videTitre, videSous){
     if(txs.length===0){
       var titreVide = videTitre || 'Le grand livre est vierge.';
@@ -1405,7 +1489,7 @@
       var classe = t.type==='entree' ? 'ink-credit' : 'ink-debit';
       var marques = '';
       if(!masquerAVenir && t.date > aujourdhui) marques += ' · <span class="marque-avenir">à venir</span>';
-      if(t.recurrent) marques += ' <span class="marque-recurrent" title="Mouvement récurrent">↻'+(LIBELLES_FREQUENCE[t.recurrenceFrequence] ? ' '+LIBELLES_FREQUENCE[t.recurrenceFrequence] : '')+'</span>';
+      marques += marqueRecurrentHtml(t);
       var sousTitre = libelleVirement ? libelleVirement : (cat.nom + (t.typePaiement && LIBELLES_TYPE_PAIEMENT[t.typePaiement] ? ' · '+LIBELLES_TYPE_PAIEMENT[t.typePaiement] : ''));
       return '<button class="ligne-mvt" data-id="'+t.id+'" type="button">' +
         '<span class="ligne-mvt-tick" style="background:'+(compteVir ? compteVir.couleur : cat.couleur)+'"></span>' +
@@ -1551,7 +1635,7 @@
       var classe = t.type==='entree' ? 'ink-credit' : 'ink-debit';
       var marques = '';
       if(t.date > aujourdhui) marques += ' · <span class="marque-avenir">à venir</span>';
-      if(t.recurrent) marques += ' <span class="marque-recurrent" title="Mouvement récurrent">↻'+(LIBELLES_FREQUENCE[t.recurrenceFrequence] ? ' '+LIBELLES_FREQUENCE[t.recurrenceFrequence] : '')+'</span>';
+      marques += marqueRecurrentHtml(t);
       var sousTitre = (libelleVirement ? libelleVirement : (cat.nom + (t.typePaiement && LIBELLES_TYPE_PAIEMENT[t.typePaiement] ? ' · '+LIBELLES_TYPE_PAIEMENT[t.typePaiement] : '')));
       return '<button class="ligne-mvt" data-id="'+t.id+'" type="button">' +
         '<span class="ligne-mvt-tick" style="background:'+(compteVir ? compteVir.couleur : cat.couleur)+'"></span>' +
@@ -2923,6 +3007,11 @@
     var dejaRecurrent = document.getElementById('input-est-recurrent-existant').value === '1';
     var recurrencePossible = !estCompteCible || virementDepuisCompte;
     document.getElementById('ligne-champ-recurrent').style.display = (recurrencePossible && !dejaRecurrent) ? 'flex' : 'none';
+    // Date de fin de série : proposée dès qu'une récurrence est choisie, et aussi pour une occurrence d'une série
+    // existante (où le champ Récurrence ci-dessus est masqué) — c'est le seul endroit où l'on peut terminer, raccourcir
+    // ou reprolonger une série. Pour un virement, la fin s'applique aussi aux écritures miroir du compte d'épargne.
+    var frequenceFormulaire = document.getElementById('input-recurrence').value;
+    document.getElementById('ligne-champ-recurrence-fin').style.display = (recurrencePossible && (dejaRecurrent || frequenceFormulaire !== 'aucune')) ? 'flex' : 'none';
 
     // « Miroir à partir de » n'a de sens que pour une SÉRIE récurrente (un virement ponctuel se
     // reflète toujours immédiatement, sans possibilité de décalage) et un compte effectivement
@@ -2951,6 +3040,7 @@
     document.getElementById('input-miroir-depuis').value = '';
     document.getElementById('input-est-recurrent-existant').value = '';
     document.getElementById('input-a-miroir-existant').value = '';
+    document.getElementById('input-recurrence-fin').value = '';
     document.querySelectorAll('.segment-type button').forEach(function(b){ b.classList.remove('actif'); });
     remplirComptesCible();
     var selectCompte = document.getElementById('input-compte-cible');
@@ -2977,6 +3067,7 @@
       document.getElementById('input-type-paiement').value = t.typePaiement || '';
       document.getElementById('input-compte-virement').value = t.compteVirement || '';
       document.getElementById('input-miroir-depuis').value = t.miroirDepuis || '';
+      document.getElementById('input-recurrence-fin').value = t.recurrenceFin || '';
       document.getElementById('input-est-recurrent-existant').value = t.recurrenceId ? '1' : '';
       document.getElementById('input-a-miroir-existant').value = t.miroirId ? '1' : '';
       document.getElementById('input-description').value = t.description || '';
@@ -3023,6 +3114,9 @@
   document.getElementById('input-type-paiement').addEventListener('change', appliquerVisibiliteCompteVirement);
   document.getElementById('input-compte-virement').addEventListener('change', appliquerVisibiliteCompteVirement);
   document.getElementById('input-recurrence').addEventListener('change', appliquerVisibiliteCompteVirement);
+  document.getElementById('btn-effacer-recurrence-fin').addEventListener('click', function(){
+    document.getElementById('input-recurrence-fin').value = '';
+  });
   document.querySelectorAll('.segment-type button').forEach(function(btn){
     btn.addEventListener('click', function(){
       document.querySelectorAll('.segment-type button').forEach(function(b){ b.classList.remove('actif'); });
@@ -3046,6 +3140,12 @@
     var miroirDepuisChoisi = document.getElementById('input-miroir-depuis').value;
     var selectCompte = document.getElementById('input-compte-cible');
     var compteCible = selectCompte.disabled ? document.getElementById('input-compte-source').value : selectCompte.value;
+    // Date de fin de série (facultative, « YYYY-MM-DD », dernière échéance incluse) : lue seulement si son champ
+    // est affiché — récurrence choisie, ou mouvement déjà membre d'une série (voir appliquerVisibiliteCompteVirement) ;
+    // une valeur restée dans un champ masqué (récurrence repassée sur « Aucune ») est ignorée.
+    var champFinAffiche = document.getElementById('ligne-champ-recurrence-fin').style.display !== 'none';
+    var recurrenceFinChoisie = champFinAffiche ? (document.getElementById('input-recurrence-fin').value || '') : '';
+    if(recurrenceFinChoisie && recurrenceFinChoisie < date){ toast('La date de fin doit être postérieure ou égale à la date du mouvement'); return; }
 
     if(compteCible){
       var compte = getCompte(compteCible);
@@ -3081,6 +3181,7 @@
           nouvelleVir.recurrent = true;
           nouvelleVir.recurrenceId = nouvelleVir.id;
           nouvelleVir.recurrenceFrequence = frequenceVir;
+          if(recurrenceFinChoisie) nouvelleVir.recurrenceFin = recurrenceFinChoisie;
           var occVir = genererOccurrencesRecurrentes(nouvelleVir, frequenceVir);
           state.transactions = state.transactions.concat(occVir);
           state.transactions.push(nouvelleVir);
@@ -3088,7 +3189,7 @@
           occVir.concat([nouvelleVir]).forEach(function(occ){
             if(occ.date >= seuilVir) creerMiroirVirement(occ);
           });
-          var suffixeVir = frequenceVir==='annuel' ? 'reconduite l\'an prochain' : 'jusqu\'à fin d\'année';
+          var suffixeVir = libelleHorizonSerie(frequenceVir, date, recurrenceFinChoisie);
           toast(occVir.length>0 ? ('Virement ajouté + '+occVir.length+' échéance(s) '+suffixeVir) : 'Virement ajouté');
         } else {
           state.transactions.push(nouvelleVir);
@@ -3122,6 +3223,25 @@
     if(id){
       var t = state.transactions.find(function(x){return x.id===id;});
       if(t){
+        // Date de fin d'une série EXISTANTE : analysée (et confirmée si besoin) avant toute mutation de t, pour
+        // qu'un « Annuler » ne laisse aucune modification à moitié faite en mémoire. Rien n'est recalculé si la
+        // date n'a pas bougé : éditer un montant ne doit jamais prolonger ni raccourcir une série (ce qui pourrait
+        // ressusciter des échéances supprimées à la main auparavant).
+        var ancienneFinSerie = t.recurrenceFin || '';
+        var finSerieModifiee = !!t.recurrenceId && recurrenceFinChoisie !== ancienneFinSerie;
+        if(finSerieModifiee && recurrenceFinChoisie){
+          var echeancesAbandonnees = echeancesApresFin(t.recurrenceId, recurrenceFinChoisie).filter(function(x){ return x.id !== t.id; });
+          if(echeancesAbandonnees.length>0){
+            var aujourdhuiFin = dateLocaleISO();
+            var nbAbandonnees = echeancesAbandonnees.length;
+            var nbAbandonneesPassees = echeancesAbandonnees.filter(function(x){ return x.date <= aujourdhuiFin; }).length;
+            var questionFin = 'La série se terminera le '+formatDateAffichage(recurrenceFinChoisie)+'.\n\n'+
+              nbAbandonnees+(nbAbandonnees>1 ? ' échéances postérieures seront supprimées' : ' échéance postérieure sera supprimée')+
+              (nbAbandonneesPassees>0 ? ' (dont '+nbAbandonneesPassees+' déjà passée'+(nbAbandonneesPassees>1?'s':'')+' : le solde sera recalculé)' : '')+
+              '.\n\nContinuer ?';
+            if(!confirm(questionFin)) return;
+          }
+        }
         // Capturé AVANT toute mutation : distingue une occurrence qui appartenait déjà à une
         // série (la cascade tout en bas doit s'appliquer) d'une conversion en récurrent qui a
         // lieu dans CETTE édition (ses occurrences sœurs sont générées juste en dessous déjà à
@@ -3159,6 +3279,7 @@
           t.recurrent = true;
           t.recurrenceId = t.id;
           t.recurrenceFrequence = frequenceConv;
+          if(recurrenceFinChoisie) t.recurrenceFin = recurrenceFinChoisie;
           var occConv = genererOccurrencesRecurrentes(t, frequenceConv);
           state.transactions = state.transactions.concat(occConv);
           // Virement vers/depuis un compte d'épargne : comme à la création d'une série (voir plus
@@ -3193,6 +3314,13 @@
           var nbPropagees = propagerModificationSerie(t);
           if(nbPropagees>0) messageToast += ' + '+nbPropagees+' occurrence(s) à venir mise(s) à jour';
         }
+        if(finSerieModifiee){
+          var resultatFin = appliquerFinSerie(t.recurrenceId, recurrenceFinChoisie);
+          var detailFin = [];
+          if(resultatFin.retirees>0) detailFin.push(resultatFin.retirees+' échéance(s) supprimée(s)');
+          if(resultatFin.ajoutees>0) detailFin.push(resultatFin.ajoutees+' échéance(s) ajoutée(s)');
+          messageToast += ' · '+(recurrenceFinChoisie ? 'fin de série le '+formatDateAffichage(recurrenceFinChoisie) : 'fin de série retirée')+(detailFin.length>0 ? ' ('+detailFin.join(', ')+')' : '');
+        }
         toast(messageToast);
       }
     } else {
@@ -3202,6 +3330,7 @@
         nouvelle.recurrent = true;
         nouvelle.recurrenceId = nouvelle.id;
         nouvelle.recurrenceFrequence = frequence;
+        if(recurrenceFinChoisie) nouvelle.recurrenceFin = recurrenceFinChoisie;
         var occurrences = genererOccurrencesRecurrentes(nouvelle, frequence);
         state.transactions = state.transactions.concat(occurrences);
         state.transactions.push(nouvelle);
@@ -3211,7 +3340,7 @@
         occurrences.concat([nouvelle]).forEach(function(occ){
           if(occ.date >= seuilMiroirCreation) creerMiroirVirement(occ);
         });
-        var suffixe = frequence==='annuel' ? 'reconduite l\'an prochain' : 'jusqu\'à fin d\'année';
+        var suffixe = libelleHorizonSerie(frequence, date, recurrenceFinChoisie);
         toast(occurrences.length>0 ? ('Mouvement ajouté + '+occurrences.length+' échéance(s) '+suffixe) : 'Mouvement ajouté');
       } else {
         state.transactions.push(nouvelle);
@@ -3249,6 +3378,15 @@
       var occurrencesASupprimer = state.transactions.filter(function(x){ return x.recurrenceId===t.recurrenceId && x.date>=t.date; });
       occurrencesASupprimer.forEach(function(x){ if(x.miroirId) supprimerMiroirLie(x); });
       state.transactions = state.transactions.filter(function(x){ return !(x.recurrenceId===t.recurrenceId && x.date>=t.date); });
+      // La série se termine ici : on le consigne comme date de fin sur les échéances conservées (la plus tardive).
+      // Sans cette trace, la reconduction de début d'année (synchroniserRecurrences) reprendrait le cycle à partir
+      // de la dernière occurrence restante et régénérerait ce qu'on vient de supprimer — en doublon d'une éventuelle
+      // nouvelle série créée entre-temps.
+      var echeancesConservees = state.transactions.filter(function(x){ return x.recurrenceId===t.recurrenceId; });
+      if(echeancesConservees.length>0){
+        var derniereConservee = echeancesConservees.reduce(function(a,b){ return a.date > b.date ? a : b; }).date;
+        echeancesConservees.forEach(function(x){ x.recurrenceFin = derniereConservee; });
+      }
     } else {
       if(t.miroirId) supprimerMiroirLie(t);
       state.transactions = state.transactions.filter(function(x){return x.id!==id;});
@@ -3276,6 +3414,7 @@
     document.getElementById('input-est-recurrent-existant').value = '';
     document.getElementById('input-a-miroir-existant').value = '';
     document.getElementById('input-miroir-depuis').value = '';
+    document.getElementById('input-recurrence-fin').value = '';
     document.getElementById('input-compte-cible').disabled = false;
     appliquerVisibiliteCompteVirement();
     toast('Duplicata prêt — modifiez si besoin puis enregistrez');
