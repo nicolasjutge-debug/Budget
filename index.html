@@ -2066,22 +2066,55 @@
       '<p class="arbitrage-treso-note">Projection jour par jour : échéances déjà saisies à leur date de débit (virements d\'épargne planifiés maintenus) et dépenses courantes au rythme des '+base.rythme.jours+' derniers jours (≈ '+formatMontant(base.rythme.total*JOURS_PAR_MOIS)+'/mois)'+(state.arbitrages.length ? ', plafonds déjà retenus pris en compte' : '')+'.</p>' +
     '</div>';
   }
-  function propositionsArbitrage(t, plan){
+  function propositionsArbitrage(t, plan, base){
     if(t.sorties<=0) return [];
     var mois = nbMoisPeriode();
-    var rythme = rythmeDepensesCourantes();
+    var rythme = base.rythme;
     var idInteressement = idCategorieInteressement();
     var pistes = [];
     plan.forEach(function(c){
       if(categorieProtegee(c.id, idInteressement)) return;
       var courant = (rythme.parCategorie[c.id]||0) * JOURS_PAR_MOIS;      // part réellement plafonnable
+      if(courant < 1) return;
       var cibleMensuelle = (c.objectif/100*t.sorties) / mois;
       var moyenne = c.montant / mois;
-      var reduction = Math.min(Math.round(moyenne - cibleMensuelle), Math.floor(courant));
-      if(reduction < 1) return;
-      pistes.push({id:c.id, nom:c.nom, couleur:c.couleur, moyenne:moyenne, cible:cibleMensuelle, courant:courant, reduction:reduction});
+      var exces = Math.max(0, Math.round(moyenne - cibleMensuelle));
+      pistes.push({id:c.id, nom:c.nom, couleur:c.couleur, moyenne:moyenne, cible:cibleMensuelle, courant:courant,
+        fixe:(rythme.fixeParCategorie[c.id]||0), exces:exces, reduction:Math.min(exces, Math.floor(courant)), coche:false});
     });
-    return pistes.sort(function(a,b){ return b.reduction - a.reduction; });
+    // Postes au-dessus de leur objectif d'abord (les plus excédentaires en tête), puis les autres par dépenses courantes décroissantes.
+    pistes.sort(function(a,b){ return ((b.exces>0)-(a.exces>0)) || (b.exces-a.exces) || (b.courant-a.courant); });
+    if(base.decouvert){
+      // Le découvert prévu fixe le besoin : on cherche les réductions minimales (€/mois) qui laissent le compte
+      // créditeur, sans jamais toucher à l'épargne. D'abord jusqu'à 50 % des dépenses courantes de chaque poste,
+      // puis jusqu'à 100 % si cela ne suffit pas ; l'effet de chaque essai est mesuré par la projection jour par jour.
+      var plancher = reductionsPlafonds(rythme);
+      var seuil = Math.min(0, base.solde0);
+      var essai = function(rec){
+        var r = {};
+        Object.keys(plancher).forEach(function(k){ r[k] = plancher[k]; });
+        Object.keys(rec).forEach(function(k){ r[k] = Math.max(rec[k], plancher[k]||0); });
+        return projectionTresorerie(r).min;
+      };
+      var rec = {};
+      [0.5, 1].some(function(part){
+        rec = {};
+        for(var i=0; i<pistes.length; i++){
+          var p = pistes[i], cap = Math.floor(p.courant*part);
+          if(cap < 1) continue;
+          rec[p.id] = cap;
+          if(essai(rec) >= seuil){
+            var lo = 0, hi = cap;
+            while(lo < hi){ var mid = Math.floor((lo+hi)/2); rec[p.id] = mid; if(essai(rec) >= seuil) hi = mid; else lo = mid+1; }
+            rec[p.id] = lo;
+            return true;
+          }
+        }
+        return false;
+      });
+      pistes.forEach(function(p){ if(rec[p.id] >= 1){ p.reduction = rec[p.id]; p.coche = true; } });
+    }
+    return pistes.filter(function(p){ return p.reduction >= 1; });
   }
   function blocPlafondsHtml(){
     if(state.arbitrages.length===0) return '';
@@ -2106,13 +2139,13 @@
     }).join('');
   }
   function blocArbitragesHtml(t, plan, manqueEp){
-    var pistes = propositionsArbitrage(t, plan);
     var base = projectionTresorerie({});
+    var pistes = propositionsArbitrage(t, plan, base);
     var besoin = manqueEp / nbMoisPeriode();
     var protegee = state.comptes.map(function(c){ return escapeHtml(c.nom)+' '+formatMontant(soldeCompte(c)); });
     var html = '<div class="bloc-reglage" id="bloc-arbitrages" data-besoin="'+besoin.toFixed(2)+'">' +
       '<h3 class="sous-titre">Arbitrages du budget</h3>' +
-      '<p class="aide-texte">Des marges possibles sur vos dépenses courantes (moyenne par mois, sur la période choisie ci-dessus), calculées en tenant compte du solde de votre compte courant à chaque date de débit. Vous retenez, ajustez ou ignorez chaque piste : rien n\'est appliqué sans votre accord.</p>' +
+      '<p class="aide-texte">Réductions possibles sur vos dépenses courantes, calibrées pour que votre compte courant reste créditeur à chaque date de débit, sans toucher à l\'épargne. Vous retenez, ajustez ou ignorez chaque piste : rien n\'est appliqué sans votre accord.</p>' +
       tresorerieHtml(base) +
       '<p class="arbitrage-protege">Épargne protégée'+(protegee.length ? ' : '+protegee.join(' · ') : '')+' — aucun virement n\'est créé, modifié ni proposé. Épargne, intéressement et virements ne sont jamais ciblés.</p>';
     if(pistes.length===0){
@@ -2123,8 +2156,8 @@
     } else {
       html += pistes.map(function(p){
         var actuel = plafondArbitrage(p.id);
-        return '<div class="ligne-arbitrage" data-cat="'+p.id+'" data-moyenne="'+p.moyenne.toFixed(2)+'" data-courant="'+p.courant.toFixed(2)+'">' +
-          '<label class="arbitrage-choix"><input type="checkbox" class="arb-retenir">' +
+        return '<div class="ligne-arbitrage" data-cat="'+p.id+'" data-moyenne="'+p.moyenne.toFixed(2)+'" data-courant="'+p.courant.toFixed(2)+'" data-fixe="'+p.fixe.toFixed(2)+'">' +
+          '<label class="arbitrage-choix"><input type="checkbox" class="arb-retenir"'+(p.coche ? ' checked' : '')+'>' +
             '<span class="ligne-mvt-tick" style="background:'+p.couleur+'"></span>' +
             '<span>'+escapeHtml(p.nom)+'</span></label>' +
           '<div class="arbitrage-detail">' +
@@ -2151,10 +2184,11 @@
     var bouton = bloc.querySelector('.arb-appliquer');
     function lire(ligne){
       var saisie = parseMontant(ligne.querySelector('.arb-montant').value);
-      var moyenne = parseFloat(ligne.dataset.moyenne) || 0;
       var courant = parseFloat(ligne.dataset.courant) || 0;
-      var reduction = isNaN(saisie) ? 0 : Math.min(Math.max(0, saisie), moyenne, courant);
-      return {id:ligne.dataset.cat, reduction:reduction, plafond:Math.max(0, Math.round(moyenne - reduction)), retenue:ligne.querySelector('.arb-retenir').checked};
+      var fixe = parseFloat(ligne.dataset.fixe) || 0;
+      var reduction = isNaN(saisie) ? 0 : Math.min(Math.max(0, saisie), courant);
+      // Plafond = rythme mensuel habituel (fixe + courant, 90 jours) − réduction : l'économie projetée égale la réduction saisie.
+      return {id:ligne.dataset.cat, reduction:reduction, plafond:Math.max(0, Math.floor(courant + fixe - reduction)), retenue:ligne.querySelector('.arb-retenir').checked};
     }
     function majResume(){
       var total = 0, nb = 0, reductions = {};
@@ -2176,7 +2210,7 @@
         !avec.decouvert ? ((base.decouvert ? '✓ Avec ces arbitrages, plus de découvert d\'ici le '+formatDateAffichage(avec.horizon) : 'Trésorerie : toujours aucun découvert prévu')+
           ' — point bas '+formatMontant(avec.min)+' le '+formatDateAffichage(avec.dateMin)+'.') :
         ('⚠ Avec ces arbitrages, le compte reste débiteur : point bas '+formatMontant(avec.decouvert.min)+' le '+formatDateAffichage(avec.decouvert.dateMin)+
-          ' — il manque encore '+formatMontant(-avec.decouvert.min)+'.');
+          ' — il manque encore '+formatMontant(-avec.decouvert.min)+' : cet écart vient d\'échéances fixes (charges, prêts, virements planifiés) que les plafonds ne réduisent pas. L\'épargne n\'est pas touchée.');
       bouton.disabled = nb===0;
     }
     bloc.querySelectorAll('.arb-retenir, .arb-montant').forEach(function(champ){
