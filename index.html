@@ -2109,14 +2109,39 @@
       '<p class="arbitrage-treso-note">Projection jour par jour : échéances déjà saisies à leur date de débit (virements d\'épargne planifiés maintenus) et dépenses courantes au rythme des '+base.rythme.jours+' derniers jours (≈ '+formatMontant(base.rythme.total*JOURS_PAR_MOIS)+'/mois)'+(state.arbitrages.length ? ', plafonds déjà retenus pris en compte' : '')+'.</p>' +
     '</div>';
   }
+  // Poste « auto-financé » (ex. « Noël Enfants », « Noël Parents ») : alimenté par un virement mensuel (série récurrente en Type de
+  // paiement = Virement), ou porté par un compte d'épargne / un virement mensuel de même nom. Ses dépenses sont couvertes par ces
+  // virements : il n'est pas proposé en arbitrage. « Ne plus proposer » / « remettre » priment (state.arbitragesExclus, « !id » = remis).
+  function nomSimple(x){
+    return String(x||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+      .replace(/^(virement|vir|epargne|provision|cagnotte)\s+(pour\s+|de\s+|vers\s+)?/,'').replace(/[^a-z]+/g,' ').trim();
+  }
+  function idsPostesAutoFinances(){
+    var ids = {}, noms = {};
+    state.comptes.forEach(function(c){ noms[nomSimple(c.nom)] = true; });
+    state.transactions.forEach(function(t){
+      if(t.type!=='sortie' || !t.recurrenceId || !(t.typePaiement==='virement' || t.compteVirement)) return;
+      if(t.categorie) ids[t.categorie] = true;
+      noms[nomSimple(t.description)] = true;
+    });
+    return {ids:ids, noms:noms};
+  }
+  function raisonEcart(c, auto){
+    var ex = state.arbitragesExclus, n = nomSimple(c.nom);
+    if(ex.indexOf(c.id) >= 0) return 'manuel';
+    if(ex.indexOf('!'+c.id) >= 0) return '';
+    return (auto.ids[c.id] || (n.length >= 4 && auto.noms[n])) ? 'auto' : '';
+  }
   function propositionsArbitrage(t, plan, base){
     if(t.sorties<=0) return [];
     var mois = nbMoisPeriode();
     var rythme = base.rythme;
     var idInteressement = idCategorieInteressement();
-    var pistes = [];
+    var pistes = [], ecartes = [], auto = idsPostesAutoFinances();
     plan.forEach(function(c){
-      if(categorieProtegee(c.id, idInteressement) || state.arbitragesExclus.indexOf(c.id) >= 0) return;
+      if(categorieProtegee(c.id, idInteressement)) return;
+      var raison = raisonEcart(c, auto);
+      if(raison){ ecartes.push({id:c.id, nom:c.nom, raison:raison}); return; }
       var courant = (rythme.parCategorie[c.id]||0) * JOURS_PAR_MOIS;      // part réellement plafonnable
       if(courant < 10) return;
       var cibleMensuelle = (c.objectif/100*t.sorties) / mois;
@@ -2131,6 +2156,7 @@
     // et l'écart restant se règle par un report de date de débit (decalagesPourEquilibre), jamais en réduisant l'épargne.
     pistes = pistes.filter(function(p){ return p.reduction >= 1; });
     pistes.forEach(function(p){ p.coche = !!base.decouvert; });
+    pistes.ecartes = ecartes;
     return pistes;
   }
   function blocPlafondsHtml(){
@@ -2188,10 +2214,10 @@
       '<p class="arbitrage-resume"></p><p class="arbitrage-resume-treso"></p>' +
       '<button type="button" class="bouton-principal arb-appliquer" disabled>Retenir les arbitrages cochés</button>';
     }
-    if(state.arbitragesExclus.length){
-      html += '<p class="aide-texte" style="margin:12px 0 0">Postes écartés : ' + state.arbitragesExclus.map(function(id){
-        var cat = getCategorie(id, 'sortie');
-        return escapeHtml(cat ? cat.nom : id) + ' <button type="button" class="lien-voir-tout" style="padding:0 0 0 4px" data-action="remettre-poste" data-cat="'+id+'">remettre</button>';
+    var ecartes = pistes.ecartes || [];
+    if(ecartes.length){
+      html += '<p class="aide-texte" style="margin:12px 0 0">Postes non proposés : ' + ecartes.map(function(e){
+        return escapeHtml(e.nom) + (e.raison==='auto' ? ' (auto-financé par virement mensuel)' : '') + ' <button type="button" class="lien-voir-tout" style="padding:0 0 0 4px" data-action="remettre-poste" data-cat="'+e.id+'" data-raison="'+e.raison+'">remettre</button>';
       }).join(' · ') + '</p>';
     }
     html += blocPlafondsHtml() + '</div>';
@@ -2260,6 +2286,7 @@
     bloc.querySelectorAll('.arb-ecarter').forEach(function(btn){
       btn.addEventListener('click', function(){
         var id = btn.closest('.ligne-arbitrage').dataset.cat;
+        state.arbitragesExclus = state.arbitragesExclus.filter(function(x){ return x !== '!'+id; });
         if(state.arbitragesExclus.indexOf(id) < 0) state.arbitragesExclus.push(id);
         sauvegarder();
         renderOptimisation();
@@ -2268,7 +2295,9 @@
     });
     bloc.querySelectorAll('[data-action="remettre-poste"]').forEach(function(btn){
       btn.addEventListener('click', function(){
-        state.arbitragesExclus = state.arbitragesExclus.filter(function(x){ return x !== btn.dataset.cat; });
+        var id = btn.dataset.cat;
+        state.arbitragesExclus = state.arbitragesExclus.filter(function(x){ return x !== id; });
+        if(btn.dataset.raison === 'auto' && state.arbitragesExclus.indexOf('!'+id) < 0) state.arbitragesExclus.push('!'+id);
         sauvegarder();
         renderOptimisation();
         toast('Poste de nouveau proposé');
