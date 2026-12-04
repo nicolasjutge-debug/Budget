@@ -187,9 +187,12 @@
   .classement-nom{ flex:1; min-width:0; }
   .classement-indice{ display:block; font-size:11.5px; color:var(--ink-soft); }
   .arb-classe{ font:inherit; font-size:13px; padding:6px 8px; border:1px solid var(--line); border-radius:8px; background:#fff; max-width:48%; }
+  .filtres-periode{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:8px 0; font-size:13px; }
+  .filtres-periode label{ display:flex; align-items:center; gap:6px; }
+  .filtres-periode input[type=date]{ font:inherit; font-size:16px; padding:6px 8px; border:1px solid var(--line); border-radius:8px; background:#fff; }
   .arbitrage-reports{ margin:12px 0 0; }
   .ligne-report{ padding:8px 0; border-top:1px solid var(--line); }
-  .arb-report-date{ font:inherit; font-size:13px; padding:4px 6px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  .arb-report-date{ font:inherit; font-size:16px; padding:4px 6px; border:1px solid var(--line); border-radius:8px; background:#fff; }
   .arbitrage-poste-detail{ margin:6px 0 0; font-size:12.5px; }
   .arbitrage-poste-detail summary{ cursor:pointer; color:var(--ink-soft); }
   .ligne-detail{ display:flex; align-items:center; gap:8px; padding:5px 0; }
@@ -370,7 +373,7 @@
         <button type="button" data-type="entree">Entrée</button>
       </div>
       <label class="etiquette-champ">Montant
-        <input type="text" inputmode="decimal" id="input-montant" placeholder="0,00" required class="input-montant-champ">
+        <input type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" enterkeyhint="done" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" id="input-montant" placeholder="0,00" required class="input-montant-champ">
       </label>
       <label class="etiquette-champ" id="ligne-champ-categorie">Catégorie
         <select id="input-categorie" class="input-select"></select>
@@ -1807,20 +1810,23 @@
     // dans Échéances à venir sur le Dashboard, pas ici (voir soldeGlobal). La recherche ci-dessus est
     // la seule façon de retrouver un mouvement passé (hors mois en cours) ou futur depuis cette vue.
     var aujourdhuiMvts = dateLocaleISO();
+    var per = periodeMouvements();
 
     if(compteAffiche){
       var compte = getCompte(compteAffiche);
-      var txsCompte = (compte.transactions||[]).filter(function(t){ return t.date.slice(0,7)===moisCourantMvts && t.date<=aujourdhuiMvts; }).sort(trierParDateDesc);
+      var txsCompte = (compte.transactions||[]).filter(function(t){ return selonPeriodeMouvements(t, per, moisCourantMvts, aujourdhuiMvts); }).sort(trierParDateDesc);
       el.innerHTML =
         '<h2 class="section-titre">Mouvements</h2>' +
         champRechercheHtml() +
         '<div class="filtres-mouvements">' + selectCompteHtml + '</div>' +
+        periodeHtml(per) +
         '<p class="aide-texte">Solde actuel : '+formatMontant(soldeCompte(compte))+'</p>' +
-        renderListeMouvements(txsCompte, false, 'Aucun mouvement ce mois-ci sur ce compte.', 'Ajoutez un mouvement ou importez un relevé pour commencer.');
+        renderListeMouvements(txsCompte, false, per.active ? 'Aucun mouvement sur cette période.' : 'Aucun mouvement ce mois-ci sur ce compte.', per.active ? '' : 'Ajoutez un mouvement ou importez un relevé pour commencer.');
       document.getElementById('select-compte-mouvements').addEventListener('change', function(e){
         state.compteAffiche = e.target.value;
         renderMouvements();
       });
+      attacherPeriode(el, function(){ return compte.transactions || []; });
       attacherChampRecherche(el);
       attacherClicsLignes(el);
       return;
@@ -1832,14 +1838,16 @@
     // Archives, et le futur (ex. une occurrence plus tard ce mois-ci, la prochaine échéance d'une
     // série annuelle mécaniquement datée l'an prochain, ou les mois restants d'une série mensuelle
     // déjà pré-générés jusqu'à décembre) dans Échéances à venir sur le Dashboard, pas ici.
-    var txs = state.transactions.filter(function(t){ return t.date.slice(0,7)===moisCourantMvts && t.date<=aujourdhuiMvts; }).sort(trierParDateDesc);
+    var txs = state.transactions.filter(function(t){ return selonPeriodeMouvements(t, per, moisCourantMvts, aujourdhuiMvts); }).sort(trierParDateDesc);
     if(filtreCat !== 'toutes'){ txs = txs.filter(function(t){ return t.categorie===filtreCat; }); }
     if(filtreRec === 'ponctuels'){ txs = txs.filter(function(t){ return !t.recurrent; }); }
     else if(filtreRec === 'recurrents'){ txs = txs.filter(function(t){ return !!t.recurrent; }); }
-    var toutesCats = triAlpha(state.categoriesSortie.concat(state.categoriesEntree).concat(
-      state.comptes.map(function(c){ return {id:c.id, nom:'Virement vers '+c.nom}; })
-    ));
-    var filtreActif = (filtreCat !== 'toutes') || (filtreRec !== 'toutes');
+    var toutesCats = triAlpha(
+      state.categoriesSortie.map(function(c){ return {id:c.id, nom:libelleCategorie(c, 'sortie')}; })
+        .concat(state.categoriesEntree.map(function(c){ return {id:c.id, nom:libelleCategorie(c, 'entree')}; }))
+        .concat(state.comptes.map(function(c){ return {id:c.id, nom:'Virement vers '+c.nom}; }))
+    );
+    var filtreActif = (filtreCat !== 'toutes') || (filtreRec !== 'toutes') || per.active;
     var resumeHtml = '';
     if(txs.length>0){
       var net = txs.reduce(function(a,t){ return a + (t.type==='entree'? t.montant : -t.montant); }, 0);
@@ -1861,6 +1869,7 @@
           }).join('') +
         '</div>' +
       '</div>' +
+      periodeHtml(per) +
       resumeHtml +
       renderListeMouvements(txs, false, filtreActif ? 'Aucun mouvement ne correspond à ce filtre.' : undefined, filtreActif ? '' : undefined);
     document.getElementById('select-compte-mouvements').addEventListener('change', function(e){
@@ -1877,6 +1886,7 @@
         renderMouvements();
       });
     });
+    attacherPeriode(el, function(){ return state.transactions; });
     attacherChampRecherche(el);
     attacherClicsLignes(el);
   }
@@ -2621,19 +2631,8 @@
       reequilibrerObjectifsApresAjout(cats, nouvelle);
     }
     cats.push(nouvelle);
-    // Une catégorie a en général du sens dans les deux sens (ex. « Remboursements » peut se payer ou
-    // se recevoir) : elle est donc automatiquement dupliquée dans l'autre liste si un nom identique
-    // n'y existe pas déjà (comparaison insensible à la casse), pour ne la définir qu'une seule fois.
-    var catsOpposees = type==='sortie' ? state.categoriesEntree : state.categoriesSortie;
-    var dejaPresenteOpposee = catsOpposees.some(function(c){ return c.nom.toLowerCase()===nomTrim.toLowerCase(); });
-    if(!dejaPresenteOpposee){
-      var nouvelleOpposee = {id: genId(), nom: nomTrim, couleur: couleur};
-      if(type==='entree'){
-        nouvelleOpposee.objectif = 5;
-        reequilibrerObjectifsApresAjout(catsOpposees, nouvelleOpposee);
-      }
-      catsOpposees.push(nouvelleOpposee);
-    }
+    // Une catégorie n'est créée que dans la liste où on l'ajoute (plus de doublon automatique Entrées/Sorties) :
+    // ajoutez-la dans l'autre liste si elle y a aussi du sens.
     sauvegarder();
     renderReglages();
     toast(type==='sortie' ? 'Catégorie ajoutée — objectifs réajustés à 100%' : 'Catégorie ajoutée');
@@ -3692,10 +3691,64 @@
     var estRecurrent = document.getElementById('input-recurrence').value !== 'aucune' || dejaRecurrent;
     document.getElementById('ligne-champ-miroir-depuis').style.display = (estVirement && compteImplique && estRecurrent) ? 'flex' : 'none';
   }
+  // Champs montant (clavier décimal de l'iPhone) : aucune lettre acceptée, même collée ; un seul séparateur décimal.
+  document.addEventListener('input', function(e){
+    var c = e.target;
+    if(!c || c.tagName!=='INPUT' || c.getAttribute('inputmode')!=='decimal') return;
+    var v = c.value.replace(/[^0-9.,]/g, '').replace(/[.,](?=.*[.,])/g, '');
+    if(v !== c.value) c.value = v;
+  });
+  // Période de la vue Mouvements : mois en cours par défaut, ou « du … au … » choisi (ex. 01/01 au 31/12).
+  function periodeMouvements(){
+    var d = state.filtreDebut || '', f = state.filtreFin || '';
+    return {debut:d, fin:f, active:!!(d || f)};
+  }
+  function selonPeriodeMouvements(t, p, moisCourant, aujourdhui){
+    if(!p.active) return t.date.slice(0,7)===moisCourant && t.date<=aujourdhui;
+    return (!p.debut || t.date >= p.debut) && (!p.fin || t.date <= p.fin);
+  }
+  function periodeHtml(p){
+    var an = dateLocaleISO().slice(0,4);
+    var actif = !p.active ? 'mois' : (p.debut===an+'-01-01' && p.fin===an+'-12-31' ? 'annee' : '');
+    return '<div class="filtres-periode">' +
+      '<label>Du <input type="date" id="filtre-debut" value="'+escapeHtml(p.debut)+'"></label>' +
+      '<label>au <input type="date" id="filtre-fin" value="'+escapeHtml(p.fin)+'"></label>' +
+      '<div class="segment-type segment-type--compact" id="segment-periode" role="group" aria-label="Période affichée">' +
+        [['mois', 'Ce mois'], ['annee', 'Année'], ['tout', 'Tout']].map(function(o){
+          return '<button type="button" data-periode="'+o[0]+'" class="'+(actif===o[0] ? 'actif' : '')+'">'+o[1]+'</button>';
+        }).join('') +
+      '</div>' +
+    '</div>';
+  }
+  function attacherPeriode(el, source){
+    var debut = el.querySelector('#filtre-debut'), fin = el.querySelector('#filtre-fin');
+    function appliquer(d, f){
+      if(d && f && d > f){ var x = d; d = f; f = x; }
+      state.filtreDebut = d || ''; state.filtreFin = f || '';
+      conserverDefilement(renderMouvements);
+    }
+    debut.addEventListener('change', function(){ appliquer(debut.value, fin.value); });
+    fin.addEventListener('change', function(){ appliquer(debut.value, fin.value); });
+    el.querySelectorAll('#segment-periode button').forEach(function(btn){
+      btn.addEventListener('click', function(){
+        var an = dateLocaleISO().slice(0,4), choix = btn.dataset.periode;
+        if(choix==='mois') appliquer('', '');
+        else if(choix==='annee') appliquer(an+'-01-01', an+'-12-31');
+        else { var dates = source().map(function(t){ return t.date; }).sort(); appliquer(dates[0] || '', dates[dates.length-1] || ''); }
+      });
+    });
+  }
+  // Libellé d'une catégorie : « (Entrées) » / « (Sorties) » ajouté quand le même nom existe dans l'autre liste
+  // (ex. « Logement (Entrées) » et « Logement (Sorties) »), pour ne jamais les confondre.
+  function libelleCategorie(c, type){
+    var autre = type==='entree' ? state.categoriesSortie : state.categoriesEntree;
+    var n = normaliserRecherche(c.nom).trim();
+    return autre.some(function(x){ return normaliserRecherche(x.nom).trim()===n; }) ? c.nom+' ('+(type==='entree' ? 'Entrées' : 'Sorties')+')' : c.nom;
+  }
   function remplirCategories(type){
     var select = document.getElementById('input-categorie');
     var cats = triAlpha(type==='sortie' ? state.categoriesSortie : state.categoriesEntree);
-    select.innerHTML = cats.map(function(c){ return '<option value="'+c.id+'">'+escapeHtml(c.nom)+'</option>'; }).join('');
+    select.innerHTML = cats.map(function(c){ return '<option value="'+c.id+'">'+escapeHtml(libelleCategorie(c, type))+'</option>'; }).join('');
   }
   function ouvrirModal(transactionId){
     var modal = document.getElementById('modal-transaction');
@@ -3758,6 +3811,7 @@
     // basait encore sur la réinitialisation à vide du début de fonction).
     appliquerVisibiliteCompteVirement();
     modal.classList.add('modal--ouvert');
+    if(!t){ var champMontant = document.getElementById('input-montant'); if(champMontant) champMontant.focus(); }   // nouveau mouvement : le clavier numérique s'ouvre directement
   }
   function fermerModal(){
     document.getElementById('modal-transaction').classList.remove('modal--ouvert');
