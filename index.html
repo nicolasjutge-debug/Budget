@@ -2018,7 +2018,7 @@
   // récurrentes). `reductions` = économies mensuelles supplémentaires par catégorie (arbitrages cochés, qui
   // remplacent le plafond déjà retenu de la même catégorie). Retourne le point bas, et le découvert le plus
   // profond (début, échéance qui l'a déclenché, retour à l'équilibre) ou null.
-  function projectionTresorerie(reductions){
+  function projectionTresorerie(reductions, decales){
     var rythme = rythmeDepensesCourantes();
     var effectives = reductionsPlafonds(rythme);
     Object.keys(reductions||{}).forEach(function(id){ effectives[id] = reductions[id]; });
@@ -2029,7 +2029,10 @@
     var aujourdhui = dateLocaleISO();
     var horizon = new Date().getFullYear() + '-12-31';
     var parDate = {};
-    echeancesAVenir().forEach(function(t){ if(t.date <= horizon) (parDate[t.date] = parDate[t.date] || []).push(t); });
+    echeancesAVenir().forEach(function(t){
+      var dt = (decales && decales.items.indexOf(t) >= 0) ? decales.date : t.date;
+      if(dt <= horizon) (parDate[dt] = parDate[dt] || []).push(t);
+    });
     var solde = soldeGlobal();
     var res = {solde0:solde, min:solde, dateMin:aujourdhui, decouvert:null, horizon:horizon, rythme:rythme, tauxJour:tauxJour};
     var troncon = null, pire = null;
@@ -2051,6 +2054,37 @@
     }
     res.decouvert = pire;
     return res;
+  }
+  // Quand les plafonds ne suffisent pas : plus petit ensemble de débits à reporter (date seulement) à la reprise du solde.
+  // Les charges fixes d'abord ; les virements d'épargne planifiés ne sont envisagés qu'en dernier, montant inchangé.
+  function decalagesPourEquilibre(reductions){
+    var res = projectionTresorerie(reductions), d = res.decouvert;
+    if(!d) return null;
+    var seuil = Math.min(0, res.solde0), aujourdhui = dateLocaleISO();
+    var date = d.retour || ajouterJours(res.horizon, 1);
+    for(var avecVirements=0; avecVirements<2; avecVirements++){
+      var cand = echeancesAVenir().filter(function(t){
+        return t.type==='sortie' && t.date>aujourdhui && t.date<date && t.date<=d.dateMin && (avecVirements || !t.compteVirement);
+      }).sort(function(a,b){ return b.montant - a.montant; });
+      var pris = [], ok = false;
+      for(var i=0; i<cand.length && !ok; i++){
+        pris.push(cand[i]);
+        ok = projectionTresorerie(reductions, {items:pris, date:date}).min >= seuil;
+      }
+      if(!ok) continue;
+      for(var k=pris.length-1; k>=0; k--){
+        var sans = pris.filter(function(x,j){ return j!==k; });
+        if(sans.length && projectionTresorerie(reductions, {items:sans, date:date}).min >= seuil) pris = sans;
+      }
+      return {date:date, items:pris};
+    }
+    return null;
+  }
+  function texteDecalages(dec){
+    if(!dec) return '';
+    return ' Pour rester créditeur sans toucher à l\'épargne, reportez au '+formatDateAffichage(dec.date)+' : '+dec.items.map(function(t){
+      return '« '+(t.description||'Sortie')+' » '+formatMontant(t.montant)+' (prévu le '+formatDateAffichage(t.date)+(t.compteVirement ? ' ; virement d\'épargne : date seulement, montant inchangé' : '')+')';
+    }).join(' ; ')+'.';
   }
   function tresorerieHtml(base){
     var d = base.decouvert;
@@ -2075,7 +2109,7 @@
     plan.forEach(function(c){
       if(categorieProtegee(c.id, idInteressement)) return;
       var courant = (rythme.parCategorie[c.id]||0) * JOURS_PAR_MOIS;      // part réellement plafonnable
-      if(courant < 1) return;
+      if(courant < 10) return;
       var cibleMensuelle = (c.objectif/100*t.sorties) / mois;
       var moyenne = c.montant / mois;
       var exces = Math.max(0, Math.round(moyenne - cibleMensuelle));
@@ -2096,22 +2130,26 @@
         Object.keys(rec).forEach(function(k){ r[k] = Math.max(rec[k], plancher[k]||0); });
         return projectionTresorerie(r).min;
       };
-      var rec = {};
+      var rec = null, rec50 = null;
       [0.5, 1].some(function(part){
-        rec = {};
+        var r = {};
         for(var i=0; i<pistes.length; i++){
           var p = pistes[i], cap = Math.floor(p.courant*part);
           if(cap < 1) continue;
-          rec[p.id] = cap;
-          if(essai(rec) >= seuil){
+          r[p.id] = cap;
+          if(essai(r) >= seuil){
             var lo = 0, hi = cap;
-            while(lo < hi){ var mid = Math.floor((lo+hi)/2); rec[p.id] = mid; if(essai(rec) >= seuil) hi = mid; else lo = mid+1; }
-            rec[p.id] = lo;
+            while(lo < hi){ var mid = Math.floor((lo+hi)/2); r[p.id] = mid; if(essai(r) >= seuil) hi = mid; else lo = mid+1; }
+            r[p.id] = lo;
+            rec = r;
             return true;
           }
         }
+        if(part === 0.5) rec50 = r;
         return false;
       });
+      // Si les plafonds ne suffisent pas, on garde des réductions réalistes (50 %) : le reste se règle par un report de débit.
+      rec = rec || rec50 || {};
       pistes.forEach(function(p){ if(rec[p.id] >= 1){ p.reduction = rec[p.id]; p.coche = true; } });
     }
     return pistes.filter(function(p){ return p.reduction >= 1; });
@@ -2147,11 +2185,11 @@
       '<h3 class="sous-titre">Arbitrages du budget</h3>' +
       '<p class="aide-texte">Réductions possibles sur vos dépenses courantes, calibrées pour que votre compte courant reste créditeur à chaque date de débit, sans toucher à l\'épargne. Vous retenez, ajustez ou ignorez chaque piste : rien n\'est appliqué sans votre accord.</p>' +
       tresorerieHtml(base) +
-      '<p class="arbitrage-protege">Épargne protégée'+(protegee.length ? ' : '+protegee.join(' · ') : '')+' — aucun virement n\'est créé, modifié ni proposé. Épargne, intéressement et virements ne sont jamais ciblés.</p>';
+      '<p class="arbitrage-protege">Épargne protégée'+(protegee.length ? ' : '+protegee.join(' · ') : '')+' — aucun virement n\'est créé ni modifié et aucun montant d\'épargne n\'est réduit. Épargne, intéressement et virements ne sont jamais ciblés par les plafonds.</p>';
     if(pistes.length===0){
       html += '<p class="aide-texte" style="margin:0">'+(
         t.sorties<=0 ? 'Ajoutez des sorties pour obtenir des pistes d\'arbitrage.' :
-        base.decouvert ? 'Aucune dépense courante à plafonner : ce découvert vient d\'échéances fixes. Pistes : décaler leur date de débit, ou terminer / remplacer une série (date de fin).' :
+        base.decouvert ? 'Aucune dépense courante à plafonner : ce découvert vient d\'échéances fixes. Pistes : décaler leur date de débit, ou terminer / remplacer une série (date de fin).'+escapeHtml(texteDecalages(decalagesPourEquilibre({}))) :
         'Aucune dépense courante ne dépasse son objectif sur cette période : rien à arbitrer.')+'</p>';
     } else {
       html += pistes.map(function(p){
@@ -2161,7 +2199,7 @@
             '<span class="ligne-mvt-tick" style="background:'+p.couleur+'"></span>' +
             '<span>'+escapeHtml(p.nom)+'</span></label>' +
           '<div class="arbitrage-detail">' +
-            '<span>Moyenne '+formatMontant(p.moyenne)+'/mois · objectif '+formatMontant(p.cible)+'/mois · dépenses courantes ≈ '+formatMontant(p.courant)+'/mois'+(actuel!==null ? ' · plafond actuel '+formatMontant(actuel) : '')+'</span>' +
+            '<span>Moyenne '+formatMontant(p.moyenne)+'/mois · rythme actuel '+formatMontant(p.courant+p.fixe)+'/mois dont '+formatMontant(p.fixe)+' fixes · objectif '+formatMontant(p.cible)+'/mois · dépenses courantes ≈ '+formatMontant(p.courant)+'/mois'+(actuel!==null ? ' · plafond actuel '+formatMontant(actuel) : '')+'</span>' +
             '<span>Réduire de <input type="number" class="input-cat-objectif arb-montant" min="0" max="'+Math.floor(p.courant)+'" step="1" value="'+p.reduction+'" inputmode="numeric"> €/mois</span>' +
             '<span class="arbitrage-resultat"></span>' +
           '</div>' +
@@ -2211,6 +2249,7 @@
           ' — point bas '+formatMontant(avec.min)+' le '+formatDateAffichage(avec.dateMin)+'.') :
         ('⚠ Avec ces arbitrages, le compte reste débiteur : point bas '+formatMontant(avec.decouvert.min)+' le '+formatDateAffichage(avec.decouvert.dateMin)+
           ' — il manque encore '+formatMontant(-avec.decouvert.min)+' : cet écart vient d\'échéances fixes (charges, prêts, virements planifiés) que les plafonds ne réduisent pas. L\'épargne n\'est pas touchée.');
+      if(nb>0 && avec.decouvert) resumeTreso.textContent += texteDecalages(decalagesPourEquilibre(reductions));
       bouton.disabled = nb===0;
     }
     bloc.querySelectorAll('.arb-retenir, .arb-montant').forEach(function(champ){
