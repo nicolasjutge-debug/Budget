@@ -476,7 +476,9 @@
     // Plafonds mensuels retenus par l'utilisateur dans « Arbitrages du budget » (vue Optimisation) :
     // [{categorie, plafond, dateCreation}]. Simple repère de suivi : n'écrit jamais aucun mouvement,
     // aucun virement et ne touche à aucun compte d'épargne.
-    arbitrages: []
+    arbitrages: [],
+    // Postes que l'utilisateur ne veut plus voir proposés dans les arbitrages (ex. avance remboursée) : [idCategorie].
+    arbitragesExclus: []
   };
   // Séparé de `state` à dessein : ne doit jamais se retrouver dans un export JSON/Excel partagé.
   var identifiantsCloud = { masterKey: '', binId: '' };
@@ -774,6 +776,7 @@
         if(Array.isArray(data.comptes)) state.comptes = data.comptes;
         if(Array.isArray(data.categoriesSupprimees)) state.categoriesSupprimees = data.categoriesSupprimees;
         if(Array.isArray(data.arbitrages)) state.arbitrages = data.arbitrages;
+        if(Array.isArray(data.arbitragesExclus)) state.arbitragesExclus = data.arbitragesExclus;
       }
       // Ni donnée existante, ni erreur : vrai premier lancement — state garde ses valeurs par défaut
       // (transactions vides). On n'amorce plus JAMAIS avec un relevé figé en dur dans le code : ce
@@ -2055,36 +2058,42 @@
     res.decouvert = pire;
     return res;
   }
-  // Quand les plafonds ne suffisent pas : plus petit ensemble de débits à reporter (date seulement) à la reprise du solde.
-  // Les charges fixes d'abord ; les virements d'épargne planifiés ne sont envisagés qu'en dernier, montant inchangé.
-  function decalagesPourEquilibre(reductions){
+  // Quand les réductions ne suffisent pas : plus petit ensemble de débits à reporter (date seulement) à la reprise du solde,
+  // vérifié par la projection. mode : 'virements' (épargne planifiée, montant inchangé), 'charges' (hors virements) ou 'tous'.
+  function decalagesPourEquilibre(reductions, mode){
     var res = projectionTresorerie(reductions), d = res.decouvert;
     if(!d) return null;
     var seuil = Math.min(0, res.solde0), aujourdhui = dateLocaleISO();
     var date = d.retour || ajouterJours(res.horizon, 1);
-    for(var avecVirements=0; avecVirements<2; avecVirements++){
-      var cand = echeancesAVenir().filter(function(t){
-        return t.type==='sortie' && t.date>aujourdhui && t.date<date && t.date<=d.dateMin && (avecVirements || !t.compteVirement);
-      }).sort(function(a,b){ return b.montant - a.montant; });
-      var pris = [], ok = false;
-      for(var i=0; i<cand.length && !ok; i++){
-        pris.push(cand[i]);
-        ok = projectionTresorerie(reductions, {items:pris, date:date}).min >= seuil;
-      }
-      if(!ok) continue;
-      for(var k=pris.length-1; k>=0; k--){
-        var sans = pris.filter(function(x,j){ return j!==k; });
-        if(sans.length && projectionTresorerie(reductions, {items:sans, date:date}).min >= seuil) pris = sans;
-      }
-      return {date:date, items:pris};
+    var cand = echeancesAVenir().filter(function(t){
+      return t.type==='sortie' && t.date>aujourdhui && t.date<date && t.date<=d.dateMin && (mode==='tous' || (mode==='virements') === !!t.compteVirement);
+    }).sort(function(a,b){ return b.montant - a.montant; });
+    var pris = [], ok = false;
+    for(var i=0; i<cand.length && !ok; i++){
+      pris.push(cand[i]);
+      ok = projectionTresorerie(reductions, {items:pris, date:date}).min >= seuil;
     }
-    return null;
+    if(!ok) return null;
+    for(var k=pris.length-1; k>=0; k--){
+      var sans = pris.filter(function(x,j){ return j!==k; });
+      if(sans.length && projectionTresorerie(reductions, {items:sans, date:date}).min >= seuil) pris = sans;
+    }
+    return {date:date, items:pris};
   }
-  function texteDecalages(dec){
-    if(!dec) return '';
-    return ' Pour rester créditeur sans toucher à l\'épargne, reportez au '+formatDateAffichage(dec.date)+' : '+dec.items.map(function(t){
-      return '« '+(t.description||'Sortie')+' » '+formatMontant(t.montant)+' (prévu le '+formatDateAffichage(t.date)+(t.compteVirement ? ' ; virement d\'épargne : date seulement, montant inchangé' : '')+')';
-    }).join(' ; ')+'.';
+  function texteDecalages(reductions){
+    function liste(dec){
+      return dec.items.map(function(t){ return '« '+(t.description||'Sortie')+' » '+formatMontant(t.montant)+' (prévu le '+formatDateAffichage(t.date)+')'; }).join(' ; ');
+    }
+    var txt = '';
+    [['virements', 'virement d\'épargne : date seulement, montant inchangé'], ['charges', 'charges fixes']].forEach(function(o){
+      var dec = decalagesPourEquilibre(reductions, o[0]);
+      if(dec) txt += ' ▸ Option '+(txt ? '2' : '1')+' ('+o[1]+') : reporter au '+formatDateAffichage(dec.date)+' '+liste(dec)+' — le compte reste alors créditeur.';
+    });
+    if(!txt){
+      var dec = decalagesPourEquilibre(reductions, 'tous');
+      if(dec) txt = ' ▸ Pour rester créditeur : reporter au '+formatDateAffichage(dec.date)+' '+liste(dec)+'.';
+    }
+    return txt;
   }
   function tresorerieHtml(base){
     var d = base.decouvert;
@@ -2107,7 +2116,7 @@
     var idInteressement = idCategorieInteressement();
     var pistes = [];
     plan.forEach(function(c){
-      if(categorieProtegee(c.id, idInteressement)) return;
+      if(categorieProtegee(c.id, idInteressement) || state.arbitragesExclus.indexOf(c.id) >= 0) return;
       var courant = (rythme.parCategorie[c.id]||0) * JOURS_PAR_MOIS;      // part réellement plafonnable
       if(courant < 10) return;
       var cibleMensuelle = (c.objectif/100*t.sorties) / mois;
@@ -2118,41 +2127,11 @@
     });
     // Postes au-dessus de leur objectif d'abord (les plus excédentaires en tête), puis les autres par dépenses courantes décroissantes.
     pistes.sort(function(a,b){ return ((b.exces>0)-(a.exces>0)) || (b.exces-a.exces) || (b.courant-a.courant); });
-    if(base.decouvert){
-      // Le découvert prévu fixe le besoin : on cherche les réductions minimales (€/mois) qui laissent le compte
-      // créditeur, sans jamais toucher à l'épargne. D'abord jusqu'à 50 % des dépenses courantes de chaque poste,
-      // puis jusqu'à 100 % si cela ne suffit pas ; l'effet de chaque essai est mesuré par la projection jour par jour.
-      var plancher = reductionsPlafonds(rythme);
-      var seuil = Math.min(0, base.solde0);
-      var essai = function(rec){
-        var r = {};
-        Object.keys(plancher).forEach(function(k){ r[k] = plancher[k]; });
-        Object.keys(rec).forEach(function(k){ r[k] = Math.max(rec[k], plancher[k]||0); });
-        return projectionTresorerie(r).min;
-      };
-      var rec = null, rec50 = null;
-      [0.5, 1].some(function(part){
-        var r = {};
-        for(var i=0; i<pistes.length; i++){
-          var p = pistes[i], cap = Math.floor(p.courant*part);
-          if(cap < 1) continue;
-          r[p.id] = cap;
-          if(essai(r) >= seuil){
-            var lo = 0, hi = cap;
-            while(lo < hi){ var mid = Math.floor((lo+hi)/2); r[p.id] = mid; if(essai(r) >= seuil) hi = mid; else lo = mid+1; }
-            r[p.id] = lo;
-            rec = r;
-            return true;
-          }
-        }
-        if(part === 0.5) rec50 = r;
-        return false;
-      });
-      // Si les plafonds ne suffisent pas, on garde des réductions réalistes (50 %) : le reste se règle par un report de débit.
-      rec = rec || rec50 || {};
-      pistes.forEach(function(p){ if(rec[p.id] >= 1){ p.reduction = rec[p.id]; p.coche = true; } });
-    }
-    return pistes.filter(function(p){ return p.reduction >= 1; });
+    // Seuls les postes au-dessus de leur objectif sont ciblés ; en cas de découvert prévu leurs réductions sont pré-cochées,
+    // et l'écart restant se règle par un report de date de débit (decalagesPourEquilibre), jamais en réduisant l'épargne.
+    pistes = pistes.filter(function(p){ return p.reduction >= 1; });
+    pistes.forEach(function(p){ p.coche = !!base.decouvert; });
+    return pistes;
   }
   function blocPlafondsHtml(){
     if(state.arbitrages.length===0) return '';
@@ -2183,13 +2162,13 @@
     var protegee = state.comptes.map(function(c){ return escapeHtml(c.nom)+' '+formatMontant(soldeCompte(c)); });
     var html = '<div class="bloc-reglage" id="bloc-arbitrages" data-besoin="'+besoin.toFixed(2)+'">' +
       '<h3 class="sous-titre">Arbitrages du budget</h3>' +
-      '<p class="aide-texte">Réductions possibles sur vos dépenses courantes, calibrées pour que votre compte courant reste créditeur à chaque date de débit, sans toucher à l\'épargne. Vous retenez, ajustez ou ignorez chaque piste : rien n\'est appliqué sans votre accord.</p>' +
+      '<p class="aide-texte">Réductions possibles sur les postes au-dessus de leur objectif et, si besoin, reports de date de débit pour que votre compte courant reste créditeur, sans réduire l\'épargne. Vous retenez, ajustez ou ignorez chaque piste : rien n\'est appliqué sans votre accord.</p>' +
       tresorerieHtml(base) +
       '<p class="arbitrage-protege">Épargne protégée'+(protegee.length ? ' : '+protegee.join(' · ') : '')+' — aucun virement n\'est créé ni modifié et aucun montant d\'épargne n\'est réduit. Épargne, intéressement et virements ne sont jamais ciblés par les plafonds.</p>';
     if(pistes.length===0){
       html += '<p class="aide-texte" style="margin:0">'+(
         t.sorties<=0 ? 'Ajoutez des sorties pour obtenir des pistes d\'arbitrage.' :
-        base.decouvert ? 'Aucune dépense courante à plafonner : ce découvert vient d\'échéances fixes. Pistes : décaler leur date de débit, ou terminer / remplacer une série (date de fin).'+escapeHtml(texteDecalages(decalagesPourEquilibre({}))) :
+        base.decouvert ? 'Aucun poste au-dessus de son objectif à réduire : ce découvert vient d\'échéances fixes. Pistes : décaler leur date de débit, ou terminer / remplacer une série (date de fin).'+escapeHtml(texteDecalages({})) :
         'Aucune dépense courante ne dépasse son objectif sur cette période : rien à arbitrer.')+'</p>';
     } else {
       html += pistes.map(function(p){
@@ -2202,11 +2181,18 @@
             '<span>Moyenne '+formatMontant(p.moyenne)+'/mois · rythme actuel '+formatMontant(p.courant+p.fixe)+'/mois dont '+formatMontant(p.fixe)+' fixes · objectif '+formatMontant(p.cible)+'/mois · dépenses courantes ≈ '+formatMontant(p.courant)+'/mois'+(actuel!==null ? ' · plafond actuel '+formatMontant(actuel) : '')+'</span>' +
             '<span>Réduire de <input type="number" class="input-cat-objectif arb-montant" min="0" max="'+Math.floor(p.courant)+'" step="1" value="'+p.reduction+'" inputmode="numeric"> €/mois</span>' +
             '<span class="arbitrage-resultat"></span>' +
+            '<button type="button" class="lien-voir-tout arb-ecarter" style="padding-left:0">Ne plus proposer ce poste</button>' +
           '</div>' +
         '</div>';
       }).join('') +
       '<p class="arbitrage-resume"></p><p class="arbitrage-resume-treso"></p>' +
       '<button type="button" class="bouton-principal arb-appliquer" disabled>Retenir les arbitrages cochés</button>';
+    }
+    if(state.arbitragesExclus.length){
+      html += '<p class="aide-texte" style="margin:12px 0 0">Postes écartés : ' + state.arbitragesExclus.map(function(id){
+        var cat = getCategorie(id, 'sortie');
+        return escapeHtml(cat ? cat.nom : id) + ' <button type="button" class="lien-voir-tout" style="padding:0 0 0 4px" data-action="remettre-poste" data-cat="'+id+'">remettre</button>';
+      }).join(' · ') + '</p>';
     }
     html += blocPlafondsHtml() + '</div>';
     return html;
@@ -2249,7 +2235,7 @@
           ' — point bas '+formatMontant(avec.min)+' le '+formatDateAffichage(avec.dateMin)+'.') :
         ('⚠ Avec ces arbitrages, le compte reste débiteur : point bas '+formatMontant(avec.decouvert.min)+' le '+formatDateAffichage(avec.decouvert.dateMin)+
           ' — il manque encore '+formatMontant(-avec.decouvert.min)+' : cet écart vient d\'échéances fixes (charges, prêts, virements planifiés) que les plafonds ne réduisent pas. L\'épargne n\'est pas touchée.');
-      if(nb>0 && avec.decouvert) resumeTreso.textContent += texteDecalages(decalagesPourEquilibre(reductions));
+      if(nb>0 && avec.decouvert) resumeTreso.textContent += texteDecalages(reductions);
       bouton.disabled = nb===0;
     }
     bloc.querySelectorAll('.arb-retenir, .arb-montant').forEach(function(champ){
@@ -2270,6 +2256,23 @@
       sauvegarder();
       renderOptimisation();
       toast(retenus.length+' plafond'+pluriel+' enregistré'+pluriel);
+    });
+    bloc.querySelectorAll('.arb-ecarter').forEach(function(btn){
+      btn.addEventListener('click', function(){
+        var id = btn.closest('.ligne-arbitrage').dataset.cat;
+        if(state.arbitragesExclus.indexOf(id) < 0) state.arbitragesExclus.push(id);
+        sauvegarder();
+        renderOptimisation();
+        toast('Poste écarté des arbitrages');
+      });
+    });
+    bloc.querySelectorAll('[data-action="remettre-poste"]').forEach(function(btn){
+      btn.addEventListener('click', function(){
+        state.arbitragesExclus = state.arbitragesExclus.filter(function(x){ return x !== btn.dataset.cat; });
+        sauvegarder();
+        renderOptimisation();
+        toast('Poste de nouveau proposé');
+      });
     });
     bloc.querySelectorAll('[data-action="retirer-plafond"]').forEach(function(btn){
       btn.addEventListener('click', function(){
@@ -2798,6 +2801,7 @@
         state.comptes = Array.isArray(data.comptes) ? data.comptes : [];
         state.categoriesSupprimees = Array.isArray(data.categoriesSupprimees) ? data.categoriesSupprimees : [];
         state.arbitrages = Array.isArray(data.arbitrages) ? data.arbitrages : [];
+        state.arbitragesExclus = Array.isArray(data.arbitragesExclus) ? data.arbitragesExclus : [];
         // Mêmes réparations idempotentes qu'au démarrage (voir init) : une sauvegarde plus ancienne
         // peut contenir des virements du mois sans écriture miroir sur le compte d'épargne.
         restaurerLienVirementSeries();
@@ -2819,6 +2823,7 @@
     state.comptes = [];
     state.categoriesSupprimees = [];
     state.arbitrages = [];
+    state.arbitragesExclus = [];
     sauvegarder();
     render();
     toast('Données effacées');
@@ -3053,6 +3058,7 @@
       if(Array.isArray(recu.comptes)) state.comptes = recu.comptes;
       if(Array.isArray(recu.categoriesSupprimees)) state.categoriesSupprimees = recu.categoriesSupprimees;
       if(Array.isArray(recu.arbitrages)) state.arbitrages = recu.arbitrages;
+      if(Array.isArray(recu.arbitragesExclus)) state.arbitragesExclus = recu.arbitragesExclus;
       // Mêmes réparations idempotentes qu'au démarrage (voir init et importerJSON).
       restaurerLienVirementSeries();
       rattacherVirementsRecurrentsAuxComptes();
