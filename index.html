@@ -187,6 +187,8 @@
   .classement-nom{ flex:1; min-width:0; }
   .classement-indice{ display:block; font-size:11.5px; color:var(--ink-soft); }
   .arb-classe{ font:inherit; font-size:13px; padding:6px 8px; border:1px solid var(--line); border-radius:8px; background:#fff; max-width:48%; }
+  .input-montant-champ[type=number]{ -moz-appearance:textfield; appearance:textfield; }
+  .input-montant-champ::-webkit-outer-spin-button, .input-montant-champ::-webkit-inner-spin-button{ -webkit-appearance:none; margin:0; }
   .filtres-periode{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:8px 0; font-size:13px; }
   .filtres-periode label{ display:flex; align-items:center; gap:6px; }
   .filtres-periode input[type=date]{ font:inherit; font-size:16px; padding:6px 8px; border:1px solid var(--line); border-radius:8px; background:#fff; }
@@ -373,7 +375,7 @@
         <button type="button" data-type="entree">Entrée</button>
       </div>
       <label class="etiquette-champ">Montant
-        <input type="text" inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*" enterkeyhint="done" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" id="input-montant" placeholder="0,00" required class="input-montant-champ">
+        <input type="number" inputmode="decimal" step="any" autocomplete="off" id="input-montant" placeholder="0,00" required class="input-montant-champ">
       </label>
       <label class="etiquette-champ" id="ligne-champ-categorie">Catégorie
         <select id="input-categorie" class="input-select"></select>
@@ -3766,7 +3768,7 @@
     document.getElementById('input-est-recurrent-existant').value = '';
     document.getElementById('input-a-miroir-existant').value = '';
     document.getElementById('input-recurrence-fin').value = '';
-    document.querySelectorAll('.segment-type button').forEach(function(b){ b.classList.remove('actif'); });
+    document.querySelectorAll('#modal-transaction .segment-type button').forEach(function(b){ b.classList.remove('actif'); });
     remplirComptesCible();
     var selectCompte = document.getElementById('input-compte-cible');
     selectCompte.disabled = false;
@@ -3787,7 +3789,7 @@
     if(t){
       document.getElementById('titre-modal').textContent = 'Modifier le mouvement';
       document.getElementById('input-id-transaction').value = t.id;
-      document.getElementById('input-montant').value = String(t.montant).replace('.', ',');
+      document.getElementById('input-montant').value = String(t.montant);
       if(!compteCibleId) document.getElementById('input-categorie').value = t.categorie;
       document.getElementById('input-type-paiement').value = t.typePaiement || '';
       document.getElementById('input-compte-virement').value = t.compteVirement || '';
@@ -3811,7 +3813,6 @@
     // basait encore sur la réinitialisation à vide du début de fonction).
     appliquerVisibiliteCompteVirement();
     modal.classList.add('modal--ouvert');
-    if(!t){ var champMontant = document.getElementById('input-montant'); if(champMontant) champMontant.focus(); }   // nouveau mouvement : le clavier numérique s'ouvre directement
   }
   function fermerModal(){
     document.getElementById('modal-transaction').classList.remove('modal--ouvert');
@@ -3845,7 +3846,7 @@
   });
   document.querySelectorAll('.segment-type button').forEach(function(btn){
     btn.addEventListener('click', function(){
-      document.querySelectorAll('.segment-type button').forEach(function(b){ b.classList.remove('actif'); });
+      document.querySelectorAll('#modal-transaction .segment-type button').forEach(function(b){ b.classList.remove('actif'); });
       btn.classList.add('actif');
       var type = btn.dataset.type;
       document.getElementById('champ-type-actif').value = type;
