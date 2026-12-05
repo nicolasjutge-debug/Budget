@@ -1746,6 +1746,63 @@
   // Balisage du champ, partagé par les 3 rendus possibles de Mouvements (recherche active, un compte
   // sélectionné, Courant avec filtres — voir renderMouvements) afin qu'il reste visible et utilisable
   // depuis n'importe lequel des trois.
+  // Reclassement en masse : les résultats de la recherche (libellé, catégorie…) sont déplacés vers une autre catégorie.
+  // Ignorés : virements d'épargne et mouvements d'un autre type (une sortie ne devient pas une entrée). Une série
+  // récurrente touchée est reclassée en entier (sa catégorie doit rester identique sur toute la série). Annulable
+  // tant que la page reste ouverte.
+  var dernierReclassement = [];
+  function reclassementHtml(n){
+    var opt = function(liste, type){ return triAlpha(liste).map(function(c){ return '<option value="'+type+':'+c.id+'">'+escapeHtml(libelleCategorie(c, type))+'</option>'; }).join(''); };
+    return '<div class="bloc-reglage" id="bloc-reclasser">' +
+      '<label class="etiquette-champ">Reclasser ces '+n+' mouvement'+(n>1 ? 's' : '')+' vers la catégorie' +
+        '<select id="select-reclasser" class="input-select"><optgroup label="Sorties">'+opt(state.categoriesSortie, 'sortie')+'</optgroup><optgroup label="Entrées">'+opt(state.categoriesEntree, 'entree')+'</optgroup></select>' +
+      '</label>' +
+      '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px">' +
+        '<button type="button" class="bouton-principal" id="btn-reclasser">Reclasser</button>' +
+        (dernierReclassement.length ? '<button type="button" class="lien-voir-tout" id="btn-annuler-reclasser">Annuler le dernier reclassement ('+dernierReclassement.length+')</button>' : '') +
+      '</div>' +
+    '</div>';
+  }
+  function attacherReclassement(el, resultats){
+    var bouton = el.querySelector('#btn-reclasser');
+    if(bouton) bouton.addEventListener('click', function(){
+      var choix = el.querySelector('#select-reclasser').value.split(':'), type = choix[0], idCible = choix[1];
+      var vus = {}, cibles = [], ignores = 0, series = {};
+      resultats.forEach(function(r){
+        var t = r.t;
+        if(t.compteVirement || t.miroirId || t.type!==type){ ignores++; return; }
+        if(t.categorie===idCible) return;
+        if(t.recurrenceId) series[t.recurrenceId] = true;
+        if(!vus[t.id]){ vus[t.id] = true; cibles.push(t); }
+      });
+      var toutes = state.transactions.slice();
+      state.comptes.forEach(function(c){ toutes = toutes.concat(c.transactions || []); });
+      toutes.forEach(function(t){
+        if(t.recurrenceId && series[t.recurrenceId] && t.type===type && !t.compteVirement && !t.miroirId && t.categorie!==idCible && !vus[t.id]){ vus[t.id] = true; cibles.push(t); }
+      });
+      if(cibles.length===0){ toast('Rien à reclasser'); return; }
+      var total = cibles.reduce(function(somme, t){ return somme + t.montant; }, 0), parCat = {};
+      cibles.forEach(function(t){ var n = getCategorie(t.categorie, t.type).nom; parCat[n] = (parCat[n] || 0) + 1; });
+      var depuis = Object.keys(parCat).map(function(n){ return n+' ('+parCat[n]+')'; }).join(', ');
+      var pl = cibles.length>1 ? 's' : '';
+      if(!confirm('Reclasser '+cibles.length+' mouvement'+pl+' ('+formatMontant(total)+') vers « '+getCategorie(idCible, type).nom+' » ? Depuis : '+depuis+'.'+
+        (ignores ? ' '+ignores+' résultat'+(ignores>1 ? 's' : '')+' ignoré'+(ignores>1 ? 's' : '')+' (virement d\'épargne ou autre type).' : '')+' Les séries récurrentes concernées sont reclassées en entier.')) return;
+      dernierReclassement = cibles.map(function(t){ return {t:t, ancienne:t.categorie}; });
+      cibles.forEach(function(t){ t.categorie = idCible; });
+      sauvegarder();
+      renderMouvements();
+      toast(cibles.length+' mouvement'+pl+' reclassé'+pl);
+    });
+    var annuler = el.querySelector('#btn-annuler-reclasser');
+    if(annuler) annuler.addEventListener('click', function(){
+      var n = dernierReclassement.length;
+      dernierReclassement.forEach(function(x){ x.t.categorie = x.ancienne; });
+      dernierReclassement = [];
+      sauvegarder();
+      renderMouvements();
+      toast(n+' mouvement'+(n>1 ? 's remis' : ' remis')+' dans leur catégorie');
+    });
+  }
   function champRechercheHtml(){
     return '<div class="champ-recherche-conteneur">' +
       '<input type="search" id="input-recherche-mvts" class="input-recherche" placeholder="Rechercher : libellé, montant, catégorie, compte…" autocomplete="off" value="'+escapeHtml(rechercheMouvementsTexte)+'">' +
@@ -1795,9 +1852,11 @@
         '<h2 class="section-titre">Mouvements</h2>' +
         champRechercheHtml() +
         resumeRechercheHtml +
+        (resultatsRecherche.length ? reclassementHtml(resultatsRecherche.length) : '') +
         renderResultatsRecherche(resultatsRecherche, texteRecherche);
       attacherChampRecherche(el);
       attacherClicsLignes(el);
+      attacherReclassement(el, resultatsRecherche);
       return;
     }
 
@@ -2205,6 +2264,21 @@
   }
   // Seule suggestion (jamais appliquée seule) : les impôts et taxes sont une épargne de précaution.
   function suggestionClasse(c){ return /impot|taxe/.test(nomSimple(c.nom)) ? 'precaution' : ''; }
+  // Famille d'un poste découpé : texte avant le premier séparateur (« Enfants-Scolarité » → « enfants »).
+  function familleDuPoste(nom){ return nomSimple(String(nom).split(/\s*[-–—:\/]\s*/)[0]); }
+  // Proposition (jamais appliquée seule) : même classement que les autres postes de la famille déjà validés, s'ils sont d'accord.
+  function suggestionFamille(c){
+    var f = familleDuPoste(c.nom);
+    if(f.length < 3) return null;
+    var classes = [], source = '';
+    state.categoriesSortie.forEach(function(x){
+      if(x.id===c.id || familleDuPoste(x.nom)!==f) return;
+      var k = classePoste(x.id);
+      if(k){ classes.push(k); source = source || x.nom; }
+    });
+    var uniques = classes.filter(function(k, i){ return classes.indexOf(k)===i; });
+    return uniques.length===1 ? {classe:uniques[0], de:source} : null;
+  }
   // Poste auquel se rattache une échéance : sa catégorie, sinon la catégorie de même nom que son libellé.
   function posteDeEcheance(t){
     if(t.categorie) return t.categorie;
@@ -2311,6 +2385,8 @@
         var classe = classePoste(c.id), suggestion = classe ? '' : suggestionClasse(c), notes = [];
         if(indiceVirementMensuel(c, indices)) notes.push('virement mensuel détecté');
         if(suggestion) notes.push('suggestion : '+CLASSES_POSTE[suggestion].toLowerCase());
+        var fam = (!classe && !suggestion) ? suggestionFamille(c) : null;
+        if(fam) notes.push('suggestion : '+CLASSES_POSTE[fam.classe].toLowerCase()+' (comme « '+fam.de+' »)');
         return '<div class="ligne-classement">' +
           '<span class="ligne-mvt-tick" style="background:'+c.couleur+'"></span>' +
           '<span class="classement-nom">'+escapeHtml(c.nom)+(notes.length && !classe ? '<span class="classement-indice">'+escapeHtml(notes.join(' · '))+' — à valider</span>' : '')+'</span>' +
@@ -2629,8 +2705,15 @@
     var couleur = PALETTE_CATEGORIES[cats.length % PALETTE_CATEGORIES.length];
     var nouvelle = {id: genId(), nom: nomTrim, couleur: couleur};
     if(type==='sortie'){
-      nouvelle.objectif = 5;
-      reequilibrerObjectifsApresAjout(cats, nouvelle);
+      var famille = cats.filter(function(x){ var f = familleDuPoste(x.nom); return f.length >= 3 && f===familleDuPoste(nomTrim) && (x.objectif||0) >= 2; })
+        .sort(function(a,b){ return (b.objectif||0) - (a.objectif||0); })[0];
+      if(famille){
+        nouvelle.objectif = Math.floor(famille.objectif / 2);
+        famille.objectif -= nouvelle.objectif;
+      } else {
+        nouvelle.objectif = 5;
+        reequilibrerObjectifsApresAjout(cats, nouvelle);
+      }
     }
     cats.push(nouvelle);
     // Une catégorie n'est créée que dans la liste où on l'ajoute (plus de doublon automatique Entrées/Sorties) :
